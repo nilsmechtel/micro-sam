@@ -17,6 +17,90 @@ except ImportError:
     from segment_anything import sam_model_registry
 
 
+class _DecoderAdaptor(nn.Module):
+    """Adapter to apply the UNETR decoder on top of precomputed image embeddings.
+
+    This replicates `micro_sam.instance_segmentation.DecoderAdapter` so that the exported
+    model does not depend on the micro_sam package. The decoder submodules are taken from a
+    `torch_em` UNETR that was built with the SAM image encoder as backbone.
+    See also: https://github.com/constantinpape/torch-em/blob/main/torch_em/model/unetr.py
+    """
+    def __init__(self, unetr: nn.Module):
+        super().__init__()
+
+        self.base = unetr.base
+        self.out_conv = unetr.out_conv
+        self.deconv_out = unetr.deconv_out
+        self.decoder_head = unetr.decoder_head
+        self.final_activation = unetr.final_activation
+        self.postprocess_masks = unetr.postprocess_masks
+
+        self.decoder = unetr.decoder
+        self.deconv1 = unetr.deconv1
+        self.deconv2 = unetr.deconv2
+        self.deconv3 = unetr.deconv3
+        self.deconv4 = unetr.deconv4
+
+    def forward(self, input_, input_shape, original_shape):
+        z12 = input_
+
+        z9 = self.deconv1(z12)
+        z6 = self.deconv2(z9)
+        z3 = self.deconv3(z6)
+        z0 = self.deconv4(z3)
+
+        updated_from_encoder = [z9, z6, z3]
+
+        x = self.base(z12)
+        x = self.decoder(x, encoder_inputs=updated_from_encoder)
+        x = self.deconv_out(x)
+
+        x = torch.cat([x, z0], dim=1)
+        x = self.decoder_head(x)
+
+        x = self.out_conv(x)
+        if self.final_activation is not None:
+            x = self.final_activation(x)
+
+        x = self.postprocess_masks(x, input_shape, original_shape)
+        return x
+
+
+def _get_decoder(image_encoder: nn.Module, decoder_state, device) -> _DecoderAdaptor:
+    """Build the UNETR decoder for automatic instance segmentation and load its state.
+
+    This replicates `micro_sam.instance_segmentation.get_unetr` / `get_decoder`.
+    """
+    from torch_em.model import UNETR
+
+    # Pretrained decoder states that use transposed convolutions for upsampling contain
+    # '.block.' in the parameter names of the 'decoder.samplers' submodules, while states
+    # that use a Conv2d after interpolation contain '.conv.' instead.
+    use_conv_transpose = any(".block." in k for k in decoder_state.keys() if k.startswith("decoder.samplers"))
+
+    unetr = UNETR(
+        backbone="sam",
+        encoder=image_encoder,
+        out_channels=3,
+        use_sam_stats=True,
+        final_activation="Sigmoid",
+        use_skip_connection=False,
+        resize_input=True,
+        use_conv_transpose=use_conv_transpose,
+    )
+
+    unetr_state_dict = unetr.state_dict()
+    for k, v in unetr_state_dict.items():
+        if not k.startswith("encoder"):
+            if k not in decoder_state:
+                raise RuntimeError(f"The parameters for '{k}' could not be found in the decoder state.")
+            unetr_state_dict[k] = decoder_state[k]
+    unetr.load_state_dict(unetr_state_dict)
+    unetr.to(device)
+
+    return _DecoderAdaptor(unetr)
+
+
 class PredictorAdaptor(nn.Module):
     """Wrapper around the SamPredictor.
 
@@ -27,7 +111,8 @@ class PredictorAdaptor(nn.Module):
     decoder, then calling it without any prompts will run automatic instance segmentation (AIS):
     the UNETR decoder predicts foreground and distance maps from the image embeddings and the
     instances are computed from them via a seeded watershed.
-    Running AIS requires the `micro_sam` package.
+    Running AIS requires the `torch_em` package (for the UNETR decoder) and
+    `bioimageio.core` with `scikit-image` (for the watershed postprocessing).
 
     Args:
         model_type: The type of the model for the image encoder.
@@ -50,17 +135,14 @@ class PredictorAdaptor(nn.Module):
             load_result = self.sam.model.load_state_dict(state["model_state"], **kwargs)
             decoder_state = state.get("decoder_state")
             if decoder_state is not None:
-                # The decoder implementation is in micro_sam, which is a dependency of
-                # models that are exported with the decoder.
-                from micro_sam.instance_segmentation import get_decoder
                 device = next(self.sam.model.parameters()).device
-                self.decoder = get_decoder(self.sam.model.image_encoder, decoder_state, device=device)
+                self.decoder = _get_decoder(self.sam.model.image_encoder, decoder_state, device=device)
             return load_result
 
         # Otherwise this is a plain SAM state dict (a model exported without a decoder).
         return self.sam.model.load_state_dict(state, **kwargs)
 
-    def _automatic_instance_segmentation(self, image: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _automatic_instance_segmentation(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run automatic instance segmentation with the decoder for the image embeddings
         that were set in the forward method.
 
@@ -73,27 +155,21 @@ class PredictorAdaptor(nn.Module):
                 "so it does not support automatic instance segmentation. "
                 "At least one prompt input (box, point or mask) is required."
             )
-        from micro_sam.instance_segmentation import InstanceSegmentationWithDecoder
+        from bioimageio.core import microsam_watershed
 
-        segmenter = InstanceSegmentationWithDecoder(self.sam, self.decoder)
-        image_embeddings = {
-            "features": self.sam.features,
-            "input_size": tuple(self.sam.input_size),
-            "original_size": tuple(self.sam.original_size),
-        }
-        # The image is not used by initialize, since we pass the precomputed embeddings.
-        segmenter.initialize(image=image[0].permute(1, 2, 0).cpu().numpy(), image_embeddings=image_embeddings)
-        segmentation = segmenter.generate()
+        # Predict the foreground and distance maps from the image embeddings.
+        input_shape = tuple(self.sam.input_size)
+        original_shape = tuple(self.sam.original_size)
+        maps = self.decoder(self.sam.features, input_shape, original_shape).cpu().numpy().squeeze(0)
+        assert maps.shape[0] == 3, f"{maps.shape}"
 
-        # Depending on the micro_sam version, generate returns the instance segmentation
-        # as a label image or as a list of binary masks. We normalize to binary masks here.
-        if isinstance(segmentation, np.ndarray):
-            seg_ids = np.unique(segmentation)
-            seg_ids = seg_ids[seg_ids != 0]
-            instance_masks = [segmentation == seg_id for seg_id in seg_ids]
-        else:
-            segmentation = sorted(segmentation, key=lambda mask: mask.get("seg_id", 0))
-            instance_masks = [mask["segmentation"] for mask in segmentation]
+        # Compute the instance segmentation from the predicted maps via the seeded watershed
+        # (with the default micro_sam postprocessing parameters).
+        segmentation = microsam_watershed(maps)
+
+        seg_ids = np.unique(segmentation)
+        seg_ids = seg_ids[seg_ids != 0]
+        instance_masks = [segmentation == seg_id for seg_id in seg_ids]
 
         height, width = self.sam.original_size
         if len(instance_masks) == 0:
@@ -163,7 +239,7 @@ class PredictorAdaptor(nn.Module):
 
         # If no prompts were given we run automatic instance segmentation with the decoder.
         if box_prompts is None and point_prompts is None and mask_prompts is None:
-            masks, scores = self._automatic_instance_segmentation(image)
+            masks, scores = self._automatic_instance_segmentation()
             embeddings = self.sam.get_image_embedding()
             return masks, scores, embeddings
 

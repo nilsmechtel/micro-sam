@@ -198,15 +198,22 @@ def _get_decoder_attachment(model_type, decoder_path, tmp_dir):
 
 
 # TODO: Update this with our latest yaml file updates.
-def _write_dependencies(dependency_file, require_mobile_sam, require_micro_sam):
-    if require_micro_sam:
-        # Models that are exported with an instance segmentation decoder require micro_sam
-        # for the automatic instance segmentation functionality.
+def _write_dependencies(dependency_file, require_mobile_sam, with_decoder):
+    if with_decoder:
+        # Models that are exported with an instance segmentation decoder need torch_em
+        # for the UNETR decoder and bioimageio.core with scikit-image for the watershed
+        # postprocessing of the decoder predictions.
+        # NOTE: bioimageio.core provides the watershed since version 0.11.1
+        # (see https://github.com/bioimage-io/core-bioimage-io-python/pull/501).
         content = """name: sam
 channels:
+    - pytorch
     - conda-forge
 dependencies:
-    - micro_sam"""
+    - segment-anything
+    - torch_em
+    - bioimageio.core >=0.11.1
+    - scikit-image"""
     else:
         content = """name: sam
 channels:
@@ -541,7 +548,7 @@ def export_sam_model(
 
         dependency_file = os.path.join(tmp_dir, "environment.yaml")
         _write_dependencies(
-            dependency_file, require_mobile_sam=model_type.startswith("vit_t"), require_micro_sam=with_decoder,
+            dependency_file, require_mobile_sam=model_type.startswith("vit_t"), with_decoder=with_decoder,
         )
 
         weight_descriptions = spec.WeightsDescr(
